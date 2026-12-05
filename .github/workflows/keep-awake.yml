@@ -1,0 +1,45 @@
+# Free Supabase projects pause after about a week with too little database traffic.
+# This calls fc_pull, the same Postgres function the app uses, so the request reaches
+# the database. A health URL can return 200 without counting as activity.
+# It does not wake a project that is already paused. GitHub only runs this schedule
+# from the default branch, may start it late, and disables it after 60 days without
+# repository activity (re-enable it from the Actions tab).
+name: Keep the family server awake
+
+on:
+  schedule:
+    - cron: '17 16 * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ask Postgres for a family row
+        run: |
+          set -euo pipefail
+          url=$(sed -n "s/.*const SUPABASE_URL = '\\([^']*\\)'.*/\\1/p" index.html)
+          key=$(sed -n "s/.*const SUPABASE_KEY = '\\([^']*\\)'.*/\\1/p" index.html)
+          test -n "$url"
+          test -n "$key"
+          body=$(mktemp)
+          code=$(curl -sS -o "$body" -w "%{http_code}" --max-time 30 \
+            -X POST "$url/rest/v1/rpc/fc_pull" \
+            -H "apikey: $key" \
+            -H "Authorization: Bearer $key" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json" \
+            -d '{"fid":"keepalive0000000000000000","since":0}')
+          echo "HTTP $code"
+          cat "$body"
+          echo
+          if [[ "$code" == 2* ]]; then exit 0; fi
+          # 4xx with a Postgres/PostgREST code other than "function missing" or a JWT
+          # rejection means the function ran. P0002 (no such family) is the expected one.
+          if [[ "$code" == 4* ]] && grep -Eq '"code"[[:space:]]*:[[:space:]]*"P' "$body" \
+            && ! grep -Eq '"code"[[:space:]]*:[[:space:]]*"PGRST(202|205|301|302)"' "$body"; then
+            exit 0
+          fi
+          echo "This did not look like a live database. A paused project usually fails here, and this job cannot unpause it."
+          exit 1
