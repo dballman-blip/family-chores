@@ -8,7 +8,28 @@
 <meta name="apple-mobile-web-app-title" content="Chores">
 <meta name="theme-color" content="#fff4e6">
 <title>Ballman Family Chores</title>
-<link rel="manifest" href="manifest.json">
+<link rel="manifest" id="fcManifest">
+<script>
+/* Point the manifest at this family's launch URL before the browser fetches it.
+   iOS and Android save start_url when it is set, and a fixed "./" drops ?family=.
+   The static file has no start_url, so if this script doesn't run they keep the page URL. */
+(function () {
+  var href = 'manifest.json';
+  try {
+    var valid = function (v) { return v && /^[A-Za-z0-9]{20,64}$/.test(v) ? v : null; };
+    var urlFid = valid(new URLSearchParams(location.search).get('family'));
+    var saved = valid(localStorage.getItem('fc.fid'));
+    var left = localStorage.getItem('fc.left');
+    var home = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches;
+    var fid = null;
+    if (home && urlFid && left === urlFid) fid = saved && saved !== left ? saved : null;
+    else if (urlFid) fid = urlFid;
+    else if (saved && saved !== left) fid = saved;
+    if (fid) href = 'manifest.json?family=' + fid;
+  } catch (e) {}
+  document.getElementById('fcManifest').href = new URL(href, location.href).href;
+})();
+</script>
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-180.png">
 <style>
@@ -99,7 +120,7 @@ const SUPABASE_URL = 'https://ufmwhiwwkxncziqsblnr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_yZj9DvSAxP-oO8muSyEp-A_uWBEwN3I';
 const SB_VER = '2.119.0';
 /* ===================================================================== */
-const APP_VERSION = 'v3';
+const APP_VERSION = 'v4';
 const TZ = 'America/Vancouver';
 
 /* ---------- time (mockable for tests: window.__mockNow = ms or ?now=ISO) ---------- */
@@ -161,7 +182,8 @@ const PERM = new Set(['22023', 'P0002', '54000']);   // bad input / family not f
 async function sha256hex(t) { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t)); return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join(''); }
 class SupaStore {
   constructor() { this.l = []; this.fid = null; this.db = {}; this.seq = 0; this.ready = false; this.pulled = false; this.busy = false; this.again = false; this.full = true; this.online = null;
-    try { this.q = JSON.parse(localStorage.getItem('fc.queue')) || []; } catch { this.q = []; } }
+    try { this.q = JSON.parse(localStorage.getItem('fc.queue')) || []; } catch { this.q = []; }
+    this.lastErr = null; }
   async init() {
     await this.connect().catch(e => console.warn('sync library not loaded yet (offline?)', e));   // offline: run from cache
     const kick = full => () => { if (!document.hidden) { if (full) this.full = true; this.sync(); } };
@@ -212,11 +234,17 @@ class SupaStore {
   async sync() {
     if (this.busy) { this.again = true; return; }
     this.busy = true;
-    try { await this.connect(); do { this.again = false; await this.flush(); await this.pull(); } while (this.again); this.status(true); }
-    catch (e) { console.warn('sync failed, will retry', e); this.status(false); }
+    try { await this.connect(); do { this.again = false; await this.flush(); await this.pull(); } while (this.again); this.lastErr = null; this.status(true); }
+    catch (e) { console.warn('sync failed, will retry', e); this.lastErr = (e && e.message) || String(e || 'offline'); this.status(false); }
     finally { this.busy = false; if (!this.ready && this.fid) { this.ready = true; this.fireAll(); } }
   }
-  status(ok) { if (this.online !== ok) { this.online = ok; const el = document.getElementById('syncPill'); if (el) el.outerHTML = syncPill(); } }
+  status(ok) {
+    if (this.online === ok) return;
+    this.online = ok;
+    if (S.fid && !S.fam) { render(); return; }
+    const el = document.getElementById('syncPill'); if (el) el.outerHTML = syncPill();
+    placeOfflineBanner();
+  }
   async flush() {
     let sent = false;
     while (this.q.length) {
@@ -233,8 +261,10 @@ class SupaStore {
   async pull() {
     const fid = this.fid; if (!fid) return;
     const since = this.full ? 0 : Math.max(0, this.seq - 10);   // small overlap catches writes that committed out of order
-    const {data, error} = await this.sb.rpc('fc_pull', {fid, since});
+    let {data, error} = await this.sb.rpc('fc_pull', {fid, since});
+    if (error && error.code === 'P0002') { data = []; error = null; }   // server answered: this family id isn't there
     if (error) throw new Error(error.message || 'network');
+    if (!Array.isArray(data)) throw new Error('bad response');
     if (fid !== this.fid) return;
     this.full = false;
     const ch = [];
@@ -253,7 +283,7 @@ const store = DEMO ? new LocalStore() : new SupaStore();
 function W(p, d) { try { const r = store.merge(p, d); if (r && r.catch) r.catch(onErr); } catch (e) { onErr(e); } }
 
 /* ---------- state ---------- */
-const S = {fid: localStorage.getItem('fc.fid'), fam: null, famLoaded: false, days: {}, claims: [], reds: [], sugg: [], me: null, view: null, today: dayKey(), unsub: [], ready: false};
+const S = {fid: localStorage.getItem('fc.fid'), pendingJoin: null, fam: null, famLoaded: false, days: {}, claims: [], reds: [], sugg: [], me: null, view: null, today: dayKey(), unsub: [], ready: false};
 const famPath = () => `families/${S.fid}`;
 const sub = c => `families/${S.fid}/${c}`;
 window.FC = {S, tick, store, dayKey, render};
@@ -416,16 +446,26 @@ function choreList(kid, canTick) {
 
 /* ---------- views ---------- */
 function vSetup() {
-  return `<main><div style="text-align:center;margin-top:20px"><div style="font-size:64px">🏡</div><h1>Family Chores</h1><p class="mut">Daily must-dos, bonus extras, rewards and a family team goal.</p></div>
-  <div class="card"><h2 style="margin-top:0">✨ Set up our family</h2>
+  const home = isStandalone();
+  const pending = S.pendingJoin ? location.origin + location.pathname + '?family=' + S.pendingJoin : '';
+  const join = `<div class="card"><h2 style="margin-top:0">📲 ${home ? 'Paste your invite link to join' : 'Joining from another phone?'}</h2>
+   <p class="mut">${home
+     ? (pending
+       ? 'You removed this family from this home-screen app. Tap Join to open it again, or paste a different invite link.'
+       : 'This home-screen app keeps its own saved family, separate from Safari or Chrome. Paste your invite link to join the one you already have.')
+     : 'Open the join link a parent shares (Manage → Invite), or paste it here.'}</p>
+   <input id="sJoin" placeholder="https://…?family=…" value="${esc(pending)}"><div style="height:8px"></div><button class="${home ? 'big' : 'btn'}" data-act="join">Join family</button></div>`;
+  const create = `<div class="card"><h2 style="margin-top:0">✨ Set up our family</h2>
+   ${home ? '<div class="banner warn">Only do this if you don\'t already have a family. Paste your invite link to join above instead of starting a second one.</div>' : ''}
    <label class="f">Family name</label><input id="sName" value="Ballman Family">
    <label class="f">Dog's name</label><input id="sDog" value="Ash" placeholder="e.g. Ash">
    <label class="f">Parent PIN (Derek &amp; Lesley, 4 digits)</label><input id="sP" inputmode="numeric" maxlength="4" placeholder="••••">
    <label class="f">Blake's PIN (B-Rock)</label><input id="sB" inputmode="numeric" maxlength="4" placeholder="••••">
    <label class="f">Julia's PIN (J-Rock)</label><input id="sJ" inputmode="numeric" maxlength="4" placeholder="••••">
    <p class="mut">You can change names, PINs, chores, extras and rewards later in parent mode.</p>
-   <button class="big" data-act="create">Create family</button></div>
-  <div class="card"><h3>📲 Joining from another phone?</h3><p class="mut">Open the join link a parent shares (Manage → Invite), or paste it here.</p><input id="sJoin" placeholder="https://…?family=…"><div style="height:8px"></div><button class="btn" data-act="join">Join family</button></div>
+   <button class="big" data-act="create">Create family</button></div>`;
+  return `<main><div style="text-align:center;margin-top:20px"><div style="font-size:64px">🏡</div><h1>Family Chores</h1><p class="mut">Daily must-dos, bonus extras, rewards and a family team goal.</p></div>
+  ${home ? join + create : create + join}
   ${DEMO ? `<p class="mut" style="text-align:center"><span class="pill demo">DEMO MODE</span> Data stays on this device only.</p>` : ''}</main>`;
 }
 function vPicker() {
@@ -460,15 +500,28 @@ function vRewards() {
   <div class="card"><h3>💡 Suggest a reward</h3><input id="sugT" maxlength="80" placeholder="e.g. Trip to the trampoline park"><div style="height:8px"></div><button class="btn" data-act="suggest">Send to parents</button>
   ${S.sugg.filter(s => s.kid === k).slice(0, 5).map(s => `<div class="row"><div class="grow">${esc(s.title)}</div><span class="pill">${s.status === 'pending' ? '⏳' : s.status === 'approved' ? '✅ Added' : '🙅 Not now'}</span></div>`).join('')}</div>${goalCard()}`;
 }
+function serverUnreachable() { return !DEMO && store.online === false; }
+function offlineBanner() {
+  if (!serverUnreachable() || !S.fam) return '';
+  const n = store.pending();
+  return `<div class="banner warn" id="offlineBanner">📴 Can't reach the server. Showing this phone's saved copy${n ? ` · ${n} change${n === 1 ? '' : 's'} waiting to send` : ''}. It will catch up when the server is back.<div style="height:8px"></div><button class="sm" data-act="retry">Try again</button></div>`;
+}
+function placeOfflineBanner() {
+  const html = offlineBanner(), el = document.getElementById('offlineBanner');
+  if (!html) { if (el) el.remove(); return; }
+  if (el) { el.outerHTML = html; return; }
+  const main = document.querySelector('#app main');
+  if (main) main.insertAdjacentHTML('afterbegin', html);
+}
 function syncPill() {
   if (DEMO) return '<span class="pill demo" id="syncPill">Demo, this phone only</span>';
   const n = store.pending(), on = store.online;
-  return `<span class="pill" id="syncPill">${on === false ? `📴 Offline${n ? `, ${n} waiting` : ''}, will catch up` : on ? '✅ Live, all phones' : 'Connecting…'}</span>`;
+  return `<span class="pill" id="syncPill">${on === false ? `📴 Can't reach server${n ? ` · ${n} waiting` : ''}` : on ? '✅ Live, all phones' : 'Connecting…'}</span>`;
 }
 function settingsCard() {
   return `<div class="card"><h3>⚙️ App</h3>
   <div class="row"><div class="grow">Sounds</div><button class="sm" data-act="mute">${localStorage.getItem('fc.mute') === '1' ? '🔇 Off' : '🔊 On'}</button></div>
-  <div class="row"><div class="grow"><b>Reminders</b><div class="mut">The app shows "still to do" banners by time of day. iPhone notifications only work after Add to Home Screen (Share → Add to Home Screen) and aren't switched on in this version.</div></div></div>
+  <div class="row"><div class="grow"><b>Reminders</b><div class="mut">The app shows "still to do" banners by time of day. Add to Home Screen (Share → Add to Home Screen) from this page and the icon opens straight into this family. iPhone notifications aren't switched on in this version.</div></div></div>
   <div class="row"><div class="grow">Sync</div>${syncPill()}</div>
   <div class="row"><div class="grow">Version</div><b id="ver">Family Chores ${APP_VERSION}</b></div>
   <div class="row"><button data-act="switch">👋 Switch person</button></div></div>`;
@@ -498,7 +551,7 @@ function vHistory() {
 function vManage() {
   const f = S.fam, slotL = k => SLOTS.find(s => s.k === k)?.label;
   return `<h2>⚙️ Manage</h2>
-  <div class="card"><h3>📲 Invite the other phones</h3><p class="mut">Send this link to Lesley, Blake and Julia. It's the family's secret key, so only share it with family.</p><code id="joinLink">${esc(joinLink())}</code><div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap"><button class="btn sm" data-act="share">Share link</button><button class="sm" data-act="copy">Copy</button><button class="sm" data-act="qr">Show QR</button></div></div>
+  <div class="card"><h3>📲 Invite the other phones</h3><p class="mut">Send this link to Lesley, Blake and Julia. It's the family's secret key, so only share it with family. On their phone: open the link, then Share → Add to Home Screen. The icon opens straight into this family.</p><code id="joinLink">${esc(joinLink())}</code><div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap"><button class="btn sm" data-act="share">Share link</button><button class="sm" data-act="copy">Copy</button><button class="sm" data-act="qr">Show QR</button></div></div>
   <div class="card"><h3>👧👦 Kids</h3>${kids().map(k => `<div class="row" style="${kc(k.id)}"><span class="av">${k.emoji}</span><div class="grow"><b>${esc(k.nick || k.name)}</b><div class="mut">${pausedNow(k.id) ? '🏖️ Paused (vacation/sick)' : 'Streak active'}</div></div><button class="sm" data-act="pause" data-id="${k.id}">${pausedNow(k.id) ? 'Resume' : '🏖️ Pause'}</button><button class="sm" data-act="editKid" data-id="${k.id}">Edit</button></div>`).join('')}</div>
   <div class="card"><h3>✅ Must-dos</h3>${(f.chores || []).map(c => `<div class="row"><span style="font-size:24px">${c.emoji}</span><div class="grow"><b>${esc(T(c))}</b><div class="mut">${slotL(c.slot)} · ${(c.days || ALL).length === 7 ? 'every day' : (c.days || []).map(d => DOW[d]).join(' ')} · ${c.rotate === 'alternate' ? 'takes turns: ' + c.kids.map(kname).join(' / ') : c.kids.map(kname).join(' + ')}</div></div><button class="sm" data-act="editChore" data-id="${c.id}">Edit</button></div>`).join('')}<button class="btn sm" data-act="editChore" data-id="">+ Add must-do</button></div>
   <div class="card"><h3>⭐ Extras</h3>${(f.extras || []).map(x => `<div class="row"><span style="font-size:24px">${x.emoji}</span><div class="grow"><b>${esc(T(x))}</b><div class="mut">+${x.pts} pts</div></div><button class="sm" data-act="editItem" data-kind="extras" data-id="${x.id}">Edit</button></div>`).join('')}<button class="btn sm" data-act="editItem" data-kind="extras" data-id="">+ Add extra</button></div>
@@ -516,8 +569,16 @@ function render() {
   const app = $('#app'), tabs = $('#tabs');
   if (!S.ready) { app.innerHTML = '<main><p class="mut" style="text-align:center;margin-top:40vh">Loading…</p></main>'; return; }
   if (!S.fid) { tabs.hidden = true; document.body.style.cssText = ''; app.innerHTML = vSetup(); return; }
-  if (!S.fam) { tabs.hidden = true; app.innerHTML = `<main style="text-align:center;margin-top:30vh"><p>${S.famLoaded ? "Can't find this family yet. The first time on a new phone needs internet." : 'Loading your family…'}</p><button data-act="leave">Start over</button></main>`; return; }
-  if (!S.me || !M(S.me)) { tabs.hidden = true; document.body.style.cssText = ''; app.innerHTML = vPicker(); return; }
+  if (!S.fam) {
+    tabs.hidden = true; document.body.style.cssText = '';
+    if (serverUnreachable()) {
+      const paused = /paus/i.test(store.lastErr || '');
+      app.innerHTML = `<main style="text-align:center;margin-top:12vh"><div style="font-size:56px">📴</div><h1>Can't reach the server</h1><p>This phone knows your family, but the server didn't answer${paused ? ' (it looks paused)' : ''}. Nothing was deleted, and this is not a new setup.</p><p class="mut">Don't create a new family. Try again when the server is back. The first visit on a phone needs one successful connection before chores can show offline.</p><button class="big" data-act="retry">Try again</button><div style="height:12px"></div><button data-act="leave">Remove this family from this phone</button></main>`;
+    } else if (!S.famLoaded || (!DEMO && store.online == null)) app.innerHTML = '<main style="text-align:center;margin-top:30vh"><p>Loading your family…</p></main>';
+    else app.innerHTML = `<main style="text-align:center;margin-top:30vh"><p>Can't find this family yet. The first time on a new phone needs internet.</p><button data-act="leave">Start over</button></main>`;
+    return;
+  }
+  if (!S.me || !M(S.me)) { tabs.hidden = true; document.body.style.cssText = ''; app.innerHTML = offlineBanner() + vPicker(); return; }
   const m = M(S.me), parent = isParent();
   document.body.style.cssText = `--kc:${m.color}`;
   const T1 = parent ? [['board', '🏠', 'Board'], ['approve', '📬', 'Approve'], ['history', '📅', 'History'], ['manage', '⚙️', 'Manage']] : [['today', '✅', 'My day'], ['board', '🏠', 'Family'], ['extras', '⭐', 'Extras'], ['rewards', '🎁', 'Rewards'], ['me', '🙂', 'Me']];
@@ -525,7 +586,7 @@ function render() {
   tabs.hidden = false; const pc = pendingCount();
   tabs.innerHTML = T1.map(([v, i, l]) => `<button class="${S.view === v ? 'on' : ''}" data-act="tab" data-v="${v}"><i>${i}</i>${l}${v === 'approve' && pc ? `<span class="badge">${pc}</span>` : ''}</button>`).join('');
   const views = {today: vToday, board: vBoard, extras: vExtras, rewards: vRewards, me: vMe, approve: vApprove, history: vHistory, manage: vManage};
-  app.innerHTML = `<header class="top"><div class="who"><span class="av">${m.emoji}</span><div><b>${esc(m.nick || m.name)}</b>${parent ? ' <span class="pill">Parent</span>' : ''}<div class="mut">${niceDay(S.today)}</div></div></div>${DEMO ? '<span class="pill demo">DEMO</span>' : ''}<button class="sm" data-act="switch">Switch</button></header><main id="view-${S.view}">${views[S.view]()}</main>`;
+  app.innerHTML = `<header class="top"><div class="who"><span class="av">${m.emoji}</span><div><b>${esc(m.nick || m.name)}</b>${parent ? ' <span class="pill">Parent</span>' : ''}<div class="mut">${niceDay(S.today)}</div></div></div>${DEMO ? '<span class="pill demo">DEMO</span>' : ''}<button class="sm" data-act="switch">Switch</button></header><main id="view-${S.view}">${offlineBanner()}${views[S.view]()}</main>`;
 }
 
 /* ---------- photo compression (keeps proof under ~200KB) ---------- */
@@ -546,9 +607,10 @@ const ACT = {
     const f = {name: val('sName'), dog: val('sDog'), ppin: val('sP'), bpin: val('sB'), jpin: val('sJ')};
     if (![f.ppin, f.bpin, f.jpin].every(okPin)) return toast('PINs need to be 4 digits each');
     const fid = randId(28); W(`families/${fid}`, defaultFamily(fid, f));
-    S.fid = fid; localStorage.setItem('fc.fid', fid); subscribe(); render(); toast('Family created! 🎉');
+    rememberFamily(fid); subscribe(); render(); toast('Family created! 🎉');
   },
-  join() { const m = val('sJoin').match(/family=([A-Za-z0-9]{20,64})/) || val('sJoin').match(/^([A-Za-z0-9]{20,64})$/); if (!m) return toast('That link doesn\'t look right'); S.fid = m[1]; localStorage.setItem('fc.fid', S.fid); subscribe(); render(); },
+  join() { const m = val('sJoin').match(/family=([A-Za-z0-9]{20,64})/) || val('sJoin').match(/^([A-Za-z0-9]{20,64})$/); if (!m) return toast('That link doesn\'t look right'); rememberFamily(m[1]); subscribe(); render(); },
+  retry() { toast('Trying the server again…'); if (store.sync) store.sync(); },
   pick(el) { pinFor = el.dataset.id; pinBuf = ''; const m = M(pinFor);
     openModal(`<div class="pinw" style="${kc(m.id)}"><div class="av big">${m.emoji}</div><h2>Hi ${esc(m.nick || m.name)}!</h2><div class="mut">${m.role === 'parent' ? 'Enter the parent PIN' : 'Enter your PIN'}</div><div class="dots" id="dots">${'<span></span>'.repeat(4)}</div><div class="pad">${[1, 2, 3, 4, 5, 6, 7, 8, 9, '', 0, '⌫'].map(k => k === '' ? '<span></span>' : `<button data-act="pin" data-k="${k}">${k}</button>`).join('')}</div><button data-act="close">Cancel</button></div>`); },
   pin(el) {
@@ -639,19 +701,69 @@ const ACT = {
     try { if (!window.qrcode) await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js'; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
       const q = qrcode(0, 'M'); q.addData(joinLink()); q.make(); $('#qrBox').innerHTML = q.createSvgTag({cellSize: 4, margin: 2, scalable: true}); }
     catch { $('#qrBox').innerHTML = '<p class="mut">QR needs internet. Use Share link instead.</p>'; } },
-  leave() { if (!confirm('Remove this family from this phone? (Nothing is deleted for the others.)')) return; localStorage.removeItem('fc.fid'); localStorage.removeItem('fc.me.' + S.fid); S.fid = null; subscribe(); render(); }
+  leave() { if (!confirm('Remove this family from this phone? (Nothing is deleted for the others.)')) return; const fid = S.fid; if (fid) localStorage.setItem('fc.left', fid); localStorage.removeItem('fc.fid'); if (fid) localStorage.removeItem('fc.me.' + fid); S.fid = null; S.pendingJoin = null; syncLaunchUrl(); subscribe(); render(); }
 };
 document.addEventListener('click', e => { const el = e.target.closest('[data-act]'); if (!el || el.disabled) return; const f = ACT[el.dataset.act]; if (f) { e.preventDefault(); f(el, e); } });
 
+/* ---------- launch URL ----------
+   A home-screen web app on iOS does not share localStorage with Safari. Add to Home Screen
+   saves the page URL, unless manifest start_url is set (a fixed "./" drops the family id).
+   Keep ?family= in the address bar, and point the manifest at manifest.json?family=, so the
+   icon opens this family. fc.left stops that saved URL from undoing Leave. */
+function validFid(v) { return v && /^[A-Za-z0-9]{20,64}$/.test(v) ? v : null; }
+function isStandalone() { return navigator.standalone === true || matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches; }
+function appBase() {
+  const u = new URL(location.href);
+  if (!u.pathname.endsWith('/')) u.pathname = u.pathname.replace(/[^/]*$/, '');
+  u.search = ''; u.hash = '';
+  return u;
+}
+function updateManifest() {
+  const link = document.getElementById('fcManifest');
+  if (!link) return;
+  const u = new URL('manifest.json', appBase());
+  if (S.fid) u.searchParams.set('family', S.fid);
+  if (navigator.serviceWorker && navigator.serviceWorker.controller) u.searchParams.set('sw', APP_VERSION);
+  if (link.href !== u.href) link.href = u.href;
+}
+function syncLaunchUrl() {
+  const u = new URL(location.href);
+  if (S.fid) u.searchParams.set('family', S.fid); else u.searchParams.delete('family');
+  const next = u.pathname + u.search + u.hash, cur = location.pathname + location.search + location.hash;
+  if (next !== cur) history.replaceState(null, '', next);
+  updateManifest();
+}
+function rememberFamily(fid) {
+  S.fid = fid; S.pendingJoin = null;
+  localStorage.setItem('fc.fid', fid);
+  if (localStorage.getItem('fc.left') === fid) localStorage.removeItem('fc.left');
+  syncLaunchUrl();
+}
+function bootFamily() {
+  const urlFid = validFid(qs.get('family')), saved = validFid(localStorage.getItem('fc.fid')), left = localStorage.getItem('fc.left');
+  if (isStandalone() && urlFid && left === urlFid) {
+    S.fid = saved && saved !== left ? saved : null;
+    S.pendingJoin = S.fid ? null : urlFid;
+    if (S.fid) localStorage.setItem('fc.fid', S.fid); else localStorage.removeItem('fc.fid');
+    syncLaunchUrl();
+    return;
+  }
+  if (urlFid) { rememberFamily(urlFid); return; }
+  if (saved && saved !== left) { S.fid = saved; S.pendingJoin = null; syncLaunchUrl(); return; }
+  S.fid = null; S.pendingJoin = null; syncLaunchUrl();
+}
+
 /* ---------- boot ---------- */
 (async function boot() {
+  bootFamily();
   render();
-  const jf = qs.get('family');
-  if (jf && /^[A-Za-z0-9]{20,64}$/.test(jf)) { S.fid = jf; localStorage.setItem('fc.fid', jf); qs.delete('family'); history.replaceState(null, '', location.pathname + (qs.toString() ? '?' + qs : '')); }
-  try { await store.init(); } catch (e) { S.ready = true; $('#app').innerHTML = `<main style="text-align:center;margin-top:30vh"><p>Couldn't connect to sync.<br><span class="mut">${esc(e.message || e)}</span></p><button onclick="location.reload()">Try again</button></main>`; return; }
+  try { await store.init(); } catch (e) { console.warn('sync init failed', e); if (store.status) { store.lastErr = (e && e.message) || String(e); store.status(false); } }
   S.ready = true; subscribe(); render();
   setInterval(tick, 30000); document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
-  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+    navigator.serviceWorker.addEventListener('controllerchange', updateManifest);
+    navigator.serviceWorker.register('sw.js').then(updateManifest).catch(() => {});
+  }
 })();
 </script>
 </body></html>
